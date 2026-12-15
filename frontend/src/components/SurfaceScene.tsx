@@ -10,6 +10,7 @@ import {
 import { BufferAttribute, BufferGeometry, Color, DoubleSide, Line, LineBasicMaterial, Vector3 } from 'three'
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib'
 
+import { colorByIvChange, colorByMidPrice } from '../surface'
 import { pointIdentity as pointKey } from '../replay'
 import type { SurfaceHoverPoint, SurfacePoint } from '../types'
 
@@ -102,28 +103,6 @@ function scalePoint(
   const y = point.impliedVol * heightScale
   const z = (expiryIndexByDate.get(point.expirationDate) ?? 0) * EXPIRY_STEP
   return [x, y, z]
-}
-
-function colorByIvChange(change: number | null, maxAbs: number): string {
-  if (change === null) {
-    return '#c8d6da'
-  }
-
-  const ratio = Math.min(Math.abs(change) / Math.max(maxAbs, 0.01), 1)
-  if (change > 0) {
-    return `hsl(${10 - ratio * 8} 78% ${62 - ratio * 18}%)`
-  }
-  if (change < 0) {
-    return `hsl(${154 - ratio * 12} 46% ${54 - ratio * 14}%)`
-  }
-  return '#dbe7ea'
-}
-
-function colorByMidPrice(optionPrice: number, minPrice: number, maxPrice: number): string {
-  const span = Math.max(maxPrice - minPrice, 0.001)
-  const ratio = (optionPrice - minPrice) / span
-  const hue = 198 - ratio * 152
-  return `hsl(${hue} 70% ${58 - ratio * 12}%)`
 }
 
 function buildRows(points: SurfacePoint[], expiryMeta: ExpiryMeta[]) {
@@ -364,47 +343,52 @@ function CameraRig({
   preset: CameraPreset
   presetNonce: number
 }) {
-  const { camera } = useThree()
-  const currentTargetRef = useRef(new Vector3())
+  const { camera, invalidate } = useThree()
   const desiredPositionRef = useRef(new Vector3())
   const desiredTargetRef = useRef(new Vector3())
-  const initializedRef = useRef(false)
+  const remainingRef = useRef(0)
   const appliedPresetNonceRef = useRef<number | null>(null)
 
+  // OrbitControls owns the view once a transition ends or a user interrupts it.
   useEffect(() => {
+    const controls = controlsRef.current
+    if (!controls) return
+    const cancelTransition = () => { remainingRef.current = 0 }
+    controls.addEventListener('start', cancelTransition)
+    return () => controls.removeEventListener('start', cancelTransition)
+  }, [controlsRef])
+
+  useEffect(() => {
+    const controls = controlsRef.current
+    if (!controls || appliedPresetNonceRef.current === presetNonce) return
     const view = buildCameraView(preset, bounds)
 
-    if (!initializedRef.current) {
+    if (appliedPresetNonceRef.current === null || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       camera.position.set(...view.position)
-      currentTargetRef.current.set(...view.target)
+      controls.target.set(...view.target)
+      controls.update()
+      remainingRef.current = 0
+    } else {
       desiredPositionRef.current.set(...view.position)
       desiredTargetRef.current.set(...view.target)
-      controlsRef.current?.target.copy(currentTargetRef.current)
-      camera.lookAt(currentTargetRef.current)
-      controlsRef.current?.update()
-      initializedRef.current = true
-      appliedPresetNonceRef.current = presetNonce
-      return
+      remainingRef.current = 0.5
     }
-
-    if (appliedPresetNonceRef.current !== presetNonce) {
-      desiredPositionRef.current.set(...view.position)
-      desiredTargetRef.current.set(...view.target)
-      appliedPresetNonceRef.current = presetNonce
-    }
-  }, [bounds, camera, controlsRef, preset, presetNonce])
+    appliedPresetNonceRef.current = presetNonce
+    invalidate()
+  }, [bounds, camera, controlsRef, preset, presetNonce, invalidate])
 
   useFrame((_state, delta) => {
-    if (!initializedRef.current) {
-      return
-    }
+    const controls = controlsRef.current
+    const remaining = remainingRef.current
+    if (!controls || remaining <= 0) return
 
-    const easing = 1 - Math.exp(-delta * 8)
+    // The first demand-rendered frame can include seconds of idle time.
+    remainingRef.current = Math.max(0, remaining - Math.min(delta, 0.05))
+    const easing = 1 - (remainingRef.current / remaining) ** 3
     camera.position.lerp(desiredPositionRef.current, easing)
-    currentTargetRef.current.lerp(desiredTargetRef.current, easing)
-    controlsRef.current?.target.copy(currentTargetRef.current)
-    controlsRef.current?.update()
-    camera.lookAt(currentTargetRef.current)
+    controls.target.lerp(desiredTargetRef.current, easing)
+    controls.update()
+    if (remainingRef.current > 0) invalidate()
   })
 
   return null
@@ -731,7 +715,7 @@ export function SurfaceScene({
         <Canvas
           camera={{ far: 42, fov: 38, near: 0.1, position: initialView.position }}
           dpr={[1, 2]}
-          frameloop="always"
+          frameloop="demand"
           gl={{
             alpha: false,
             antialias: true,

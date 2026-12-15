@@ -4,13 +4,13 @@ import {
   lazy,
   useReducer,
   useMemo,
-  useDeferredValue,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
 } from 'react'
+import { matchInstrument } from './requests'
 import { ReplayPanel } from './components/ReplayPanel'
 import { frameIndex, pointIdentity, sampleSession, updateSession, type Session } from './replay'
 import { createPortal } from 'react-dom'
@@ -172,21 +172,6 @@ function getNavSectionId(hash: string): NavSectionId | null {
   return NAV_LINKS.some((link) => link.id === sectionId) ? (sectionId as NavSectionId) : null
 }
 
-function findMatchingInstrument(query: string, instruments: Instrument[]): Instrument | null {
-  const normalized = query.trim().toLowerCase()
-  if (!normalized) {
-    return null
-  }
-
-  return (
-    instruments.find((instrument) => {
-      const ticker = instrument.ticker.toLowerCase()
-      const name = instrument.name.toLowerCase()
-      return ticker === normalized || name === normalized || name.includes(normalized)
-    }) ?? null
-  )
-}
-
 function buildHoverPoint(point: SurfacePoint, previousPointMap: Map<string, SurfacePoint>): SurfaceHoverPoint {
   const previousPoint = previousPointMap.get(pointIdentity(point))
 
@@ -253,19 +238,19 @@ function buildFeedHealth({
     }
   }
 
-  if (surface && surfaceRefreshing) {
-    return {
-      detail: `Polling Yahoo again. Last successful refresh ${snapshotAgeMs === null ? 'just completed' : `${formatElapsedTime(snapshotAgeMs)} ago`}.`,
-      label: 'Refreshing',
-      tone: 'refreshing',
-    }
-  }
-
   if (surface && snapshotAgeMs !== null && snapshotAgeMs >= FEED_STALE_MS) {
     return {
       detail: `The last successful refresh was ${formatElapsedTime(snapshotAgeMs)} ago, so this snapshot may be stale.`,
       label: 'Stale snapshot',
       tone: 'warning',
+    }
+  }
+
+  if (surface && surfaceRefreshing) {
+    return {
+      detail: `Polling Yahoo again. Last successful refresh ${snapshotAgeMs === null ? 'just completed' : `${formatElapsedTime(snapshotAgeMs)} ago`}.`,
+      label: 'Refreshing',
+      tone: 'refreshing',
     }
   }
 
@@ -302,6 +287,7 @@ type SearchOverlayRect = {
 function SearchOverlay({
   visible,
   rect,
+  highlighted,
   busy,
   results,
   suggestionsReady,
@@ -310,6 +296,7 @@ function SearchOverlay({
 }: {
   visible: boolean
   rect: SearchOverlayRect | null
+  highlighted: number
   busy: boolean
   results: Instrument[]
   suggestionsReady: boolean
@@ -342,11 +329,16 @@ function SearchOverlay({
       >
         {busy ? <div className="search-state">Searching live instruments...</div> : null}
         {!busy && results.length > 0
-          ? results.map((instrument) => (
+          ? results.map((instrument, index) => (
               <button
                 key={instrument.ticker}
                 className="search-result"
-                onMouseDown={() => onSelect(instrument)}
+                role="option"
+                aria-selected={index === highlighted}
+                tabIndex={-1}
+                id={'ticker-option-' + index}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => onSelect(instrument)}
                 type="button"
               >
                 <span>
@@ -468,9 +460,9 @@ function LineChart({
         </defs>
         <polygon className="line-chart-area" fill={`url(#${gradientId})`} points={areaPoints} />
         <polyline className="line-chart-path" points={polyline} />
-        {points.map((point) => (
+        {points.map((point, index) => (
           <circle
-            key={`${title}-${point.label}`}
+            key={`${title}-${point.label}-${index}`}
             className="line-chart-dot"
             cx={scaleX(point.x)}
             cy={scaleY(point.y)}
@@ -641,9 +633,13 @@ function ContractDetailPanel({
 
 function App() {
   const [liveTicker, setLiveTicker] = useState('AAPL')
-  const [simulated, setSimulated] = useState(() => new URLSearchParams(location.search).get('demo') === '1')
+  const [simulated, setSimulated] = useState(() => import.meta.env.MODE === 'sample' || new URLSearchParams(location.search).get('demo') === '1')
 
   function setMode(demo: boolean) {
+    if (import.meta.env.MODE === 'sample') {
+      location.assign('https://volstream-production.up.railway.app/')
+      return
+    }
     const url = new URL(location.href)
     if (demo) url.searchParams.set('demo', '1')
     else url.searchParams.delete('demo')
@@ -698,7 +694,9 @@ function Desk({ selectedTicker, simulated, switchMode, selectTicker }: {
   const [pinnedKey, setPinnedKey] = useState<string | null>(null)
   const [searchOverlayRect, setSearchOverlayRect] = useState<SearchOverlayRect | null>(null)
   const searchWrapRef = useRef<HTMLDivElement | null>(null)
-  const deferredQuery = useDeferredValue(searchQuery.trim())
+  const queryText = searchQuery.trim()
+  const [highlighted, setHighlighted] = useState(-1)
+  const [resolvedQuery, setResolvedQuery] = useState('')
   const [feedClockMs, setFeedClockMs] = useState(() => Date.now())
 
   useEffect(() => {
@@ -719,8 +717,7 @@ function Desk({ selectedTicker, simulated, switchMode, selectTicker }: {
     async function loadConfiguredInstruments() {
       try {
         const instruments = await fetchConfiguredInstruments(controller.signal)
-        setConfiguredInstruments(instruments)
-        setSearchResults(instruments.slice(0, 6))
+        if (!controller.signal.aborted) setConfiguredInstruments(instruments)
       } catch (error) {
         if (error instanceof DOMException && error.name === 'AbortError') {
           return
@@ -735,24 +732,27 @@ function Desk({ selectedTicker, simulated, switchMode, selectTicker }: {
   }, [simulated])
 
   useEffect(() => {
-    if (simulated || !deferredQuery) {
+    setHighlighted(-1)
+    if (simulated || !queryText) {
+      setResolvedQuery('')
       setSearchBusy(false)
       setSearchResults(configuredInstruments.slice(0, 6))
       return
     }
 
     const controller = new AbortController()
+    setSearchBusy(true)
     const timeoutId = window.setTimeout(async () => {
-      setSearchBusy(true)
       try {
-        const results = await searchInstruments(deferredQuery, 8, controller.signal)
-        setSearchResults(results)
-      } catch (error) {
-        if (!(error instanceof DOMException && error.name === 'AbortError')) {
-          setSearchResults([])
-        }
+        const results = await searchInstruments(queryText, 8, controller.signal)
+        if (!controller.signal.aborted) setSearchResults(results)
+      } catch {
+        if (!controller.signal.aborted) setSearchResults([])
       } finally {
-        setSearchBusy(false)
+        if (!controller.signal.aborted) {
+          setResolvedQuery(queryText)
+          setSearchBusy(false)
+        }
       }
     }, 180)
 
@@ -760,7 +760,7 @@ function Desk({ selectedTicker, simulated, switchMode, selectTicker }: {
       controller.abort()
       window.clearTimeout(timeoutId)
     }
-  }, [configuredInstruments, deferredQuery, simulated])
+  }, [configuredInstruments, queryText, simulated])
 
   useLayoutEffect(() => {
     if (!searchFocused) {
@@ -817,8 +817,8 @@ function Desk({ selectedTicker, simulated, switchMode, selectTicker }: {
         if (!active) {
           return
         }
-        const completedAt = Date.now()
-        if (!nextSurface.points.length || nextSurface.ticker !== selectedTicker) {
+        const completedAt = Math.min(Date.now(), nextSurface.timestampMs)
+        if (!Number.isFinite(completedAt) || !nextSurface.points.length || nextSurface.ticker !== selectedTicker) {
           throw new Error('No matching surface data received.')
         }
         record({ type: 'receive', frame: nextSurface })
@@ -884,7 +884,7 @@ function Desk({ selectedTicker, simulated, switchMode, selectTicker }: {
     ? (crossSectionAnchor ? buildSkewForExpiry(surface, crossSectionAnchor.expirationDate) : buildFrontExpirySkew(surface))
     : []
   const notableContracts = surface ? buildNotableContracts(surface) : []
-  const scenePoints = useMemo(() => surface ? sampleScenePoints(surface.points) : [], [surface])
+  const scenePoints = useMemo(() => surface ? sampleScenePoints(surface.points, pinned) : [], [surface, pinned])
   // Use the same contract identities on both sides of the 3D comparison.
   const previousScenePoints = useMemo(() => scenePoints.flatMap(point =>
     previousPointMap.get(pointIdentity(point)) ?? []), [scenePoints, previousPointMap])
@@ -903,7 +903,7 @@ function Desk({ selectedTicker, simulated, switchMode, selectTicker }: {
   const skewSubtitle = crossSectionAnchor ? `${crossSectionAnchor.expirationDate} skew` : 'Front-month skew'
   const termSubtitle = crossSectionAnchor
     ? `${(crossSectionAnchor.moneyness * 100).toFixed(0)}% moneyness term structure`
-    : 'ATM term structure'
+    : 'Nearest-strike ATM term structure'
   const feedHealth = buildFeedHealth({
     consecutiveSurfaceFailures,
     lastSuccessfulRefreshMs,
@@ -929,6 +929,10 @@ function Desk({ selectedTicker, simulated, switchMode, selectTicker }: {
     event.preventDefault()
     const query = searchQuery.trim()
 
+    if (!query && searchFocused && searchResults[highlighted]) {
+      handleSearchSelect(searchResults[highlighted])
+      return
+    }
     if (!query) {
       setSearchFocused(false)
       setHoveredPoint(null)
@@ -940,28 +944,25 @@ function Desk({ selectedTicker, simulated, switchMode, selectTicker }: {
       return
     }
 
-    const candidate =
-      findMatchingInstrument(query, searchResults) ??
-      findMatchingInstrument(query, configuredInstruments) ??
-      null
-
-    if (candidate) {
-      handleSearchSelect(candidate)
-      return
-    }
-
-    setSearchFocused(false)
-    setActiveSection('surface-lab')
-    scrollToSection('surface-lab')
+    const matches = resolvedQuery === query ? searchResults : []
+    const chosen = searchFocused ? matches[highlighted] : undefined
+    const ticker = chosen?.ticker ?? matchInstrument(query, [...matches, ...configuredInstruments])
+    if (ticker) inspectTicker(ticker)
+    else document.getElementById('ticker-search')?.focus()
   }
 
   function handleSearchSelect(instrument: Instrument) {
+    inspectTicker(instrument.ticker)
+  }
+
+  function inspectTicker(ticker: string) {
     setSearchQuery('')
     setSearchFocused(false)
     setHoveredPoint(null)
     setPinnedKey(null)
     record({ type: 'latest' })
-    selectTicker(instrument.ticker)
+    history.replaceState(null, '', '#surface-lab')
+    selectTicker(ticker)
     setSurfaceRefreshNonce((current) => current + 1)
     setActiveSection('surface-lab')
     window.requestAnimationFrame(() => {
@@ -988,7 +989,7 @@ function Desk({ selectedTicker, simulated, switchMode, selectTicker }: {
       <header className="app-chrome">
         <div className="brand-lockup">
           <div className="brand-mark" aria-hidden="true">
-            <img src="/logo-mark.png" alt="" />
+            <img src={import.meta.env.BASE_URL + 'logo-mark.svg'} alt="" />
           </div>
           <div>
             <span className="brand-name">VolStream</span>
@@ -1054,8 +1055,27 @@ function Desk({ selectedTicker, simulated, switchMode, selectTicker }: {
                       aria-expanded={searchPanelVisible}
                       aria-haspopup="listbox"
                       aria-controls="ticker-search-results"
-                      onBlur={() => window.setTimeout(() => setSearchFocused(false), 120)}
-                      onChange={(event) => setSearchQuery(event.target.value)}
+                      role="combobox"
+                      aria-autocomplete="list"
+                      aria-activedescendant={searchPanelVisible && highlighted >= 0 ? 'ticker-option-' + highlighted : undefined}
+                      onBlur={() => setSearchFocused(false)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Escape') {
+                          setSearchFocused(false)
+                          setHighlighted(-1)
+                          return
+                        }
+                        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+                        event.preventDefault()
+                        setSearchFocused(true)
+                        if (searchBusy || !searchResults.length) return
+                        const count = searchResults.length
+                        const next = event.key === 'ArrowDown' ? (highlighted + 1) % count
+                          : (highlighted <= 0 ? count - 1 : highlighted - 1)
+                        setHighlighted(next)
+                        requestAnimationFrame(() => document.getElementById('ticker-option-' + next)?.scrollIntoView({block: 'nearest'}))
+                      }}
+                      onChange={(event) => { setSearchFocused(true); setSearchQuery(event.target.value) }}
                       onFocus={() => setSearchFocused(true)}
                       placeholder="AAPL, SPY, Tesla, Apple..."
                       value={searchQuery}
@@ -1090,7 +1110,7 @@ function Desk({ selectedTicker, simulated, switchMode, selectTicker }: {
           />
           <StatCard
             detail={summary?.frontExpiry ? `Closest to ATM in ${summary.frontExpiry}` : 'Waiting for front expiry'}
-            label="Front ATM IV"
+            label="Nearest ATM IV"
             value={summary ? formatPercent(summary.frontAtmIv) : '—'}
           />
           <StatCard
@@ -1276,12 +1296,13 @@ function Desk({ selectedTicker, simulated, switchMode, selectTicker }: {
           </section>
         </section>
         <SearchOverlay
-          busy={searchBusy}
+          highlighted={highlighted}
+          busy={searchBusy || resolvedQuery !== queryText}
           onClose={() => setSearchFocused(false)}
           onSelect={handleSearchSelect}
           rect={searchOverlayRect}
           results={searchResults}
-          suggestionsReady={configuredInstruments.length > 0}
+          suggestionsReady={Boolean(queryText) || configuredInstruments.length > 0}
           visible={searchPanelVisible}
         />
       </main>

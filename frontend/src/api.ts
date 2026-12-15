@@ -1,3 +1,4 @@
+import { withDeadline } from './requests'
 import type { Instrument, SurfacePoint, SurfaceSnapshot } from './types'
 
 type ApiInstrument = {
@@ -49,6 +50,11 @@ function buildApiUrl(path: string): string {
 }
 
 async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const timeout = path.startsWith('/api/surface/') ? 28_000 : 8_000
+  return withDeadline(request => readJson<T>(path, request), signal, timeout)
+}
+
+async function readJson<T>(path: string, signal: AbortSignal): Promise<T> {
   const response = await fetch(buildApiUrl(path), {
     headers: {
       Accept: 'application/json',
@@ -117,7 +123,7 @@ export async function fetchConfiguredInstruments(signal?: AbortSignal): Promise<
 }
 
 export async function fetchSurface(ticker: string, signal?: AbortSignal): Promise<SurfaceSnapshot> {
-  const snapshot = await getJson<ApiSurfaceSnapshot>(`/api/surface/${ticker}`, signal)
+  const snapshot = await getJson<ApiSurfaceSnapshot>(`/api/surface/${encodeURIComponent(ticker)}`, signal)
   return mapSnapshot(snapshot)
 }
 

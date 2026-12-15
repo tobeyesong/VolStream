@@ -36,8 +36,10 @@ export function updateSession(state: Session, action: SessionAction): Session {
   }
 }
 
-export function pointIdentity(point: Pick<SurfacePoint, 'expirationDate' | 'strike'>): string {
-  return point.expirationDate + ':' + point.strike
+export function pointIdentity(point: Pick<SurfacePoint, 'expirationDate' | 'strike' | 'contractSymbol'>): string {
+  // Adjusted and standard contracts can share a strike and expiration date.
+  const symbol = point.contractSymbol?.trim().toUpperCase()
+  return symbol ? 'symbol:' + symbol : point.expirationDate + ':' + point.strike
 }
 
 export function frontIv(frame: SurfaceSnapshot): number {
@@ -91,7 +93,7 @@ function csvField(value: string | number | null): string {
 export function frameCsv(frame: SurfaceSnapshot, previous: SurfaceSnapshot | null, simulated: boolean) {
   const prior = new Map(previous?.ticker === frame.ticker
     ? previous.points.map(point => [pointIdentity(point), point.impliedVol]) : [])
-  const headers = 'source,ticker,as_of_utc,spot,expiry,strike,moneyness,iv_percent,prior_utc,iv_change_pts,mark,bid,ask,volume,open_interest,delta,gamma'
+  const headers = 'source,ticker,as_of_utc,spot,expiry,strike,moneyness,iv_percent,prior_utc,iv_change_pts,mark,bid,ask,volume,open_interest,delta,gamma,contract_symbol'
   const rows = frame.points.map(point => {
     const old = prior.get(pointIdentity(point))
     return [
@@ -100,6 +102,7 @@ export function frameCsv(frame: SurfaceSnapshot, previous: SurfaceSnapshot | nul
       old === undefined || !previous ? null : new Date(previous.timestampMs).toISOString(),
       old === undefined ? null : Number(((point.impliedVol - old) * 100).toFixed(4)),
       point.optionPrice, point.bid, point.ask, point.volume, point.openInterest, point.delta, point.gamma,
+      point.contractSymbol ?? null,
     ].map(csvField).join(',')
   })
   return [headers, ...rows].join('\r\n')

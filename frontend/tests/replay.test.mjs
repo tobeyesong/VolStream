@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { Color } from 'three'
+import {
+  buildHeatmap, buildSurfaceSummary, buildTermStructure, colorByIvChange, colorByMidPrice, sampleScenePoints,
+} from '../src/surface.ts'
 import {
   HISTORY_LIMIT, frameCsv, frameIndex, frontIv, pointIdentity, sampleSession, updateSession,
 } from '../src/replay.ts'
@@ -133,4 +137,62 @@ test('CSV never compares unrelated strikes, expiries, tickers or missing history
 test('CSV escapes quotes and commas and neutralizes formula-like ticker text', () => {
   const csv = frameCsv(frame(0, [point(100, 0.2)], ' =SUM("x",1)'), null, false)
   assert.ok(csv.includes(`"' =SUM(""x"",1)"`))
+})
+
+test('standard and adjusted contracts at the same strike keep distinct histories', () => {
+  const standard = { ...point(100, 0.20), contractSymbol: 'ABC250110C00100000' }
+  const adjusted = { ...point(100, 0.70), contractSymbol: 'ABC1250110C00100000' }
+  const prior = frame(1, [standard, adjusted])
+  const current = frame(2, [{ ...adjusted, impliedVol: 0.68 }, { ...standard, impliedVol: 0.25 }])
+  const [a, b] = rows(current, prior)
+  assert.equal(a.contract_symbol, adjusted.contractSymbol)
+  assert.equal(b.contract_symbol, standard.contractSymbol)
+  assert.equal(a.iv_change_pts, '-2')
+  assert.equal(b.iv_change_pts, '5')
+  assert.equal(rows(frame(3), current)[0].iv_change_pts, '')
+  assert.equal(pointIdentity({ ...standard, contractSymbol: '  abc250110c00100000 ' }), pointIdentity(standard))
+})
+
+test('three.js parses the scene colors for changing IV and premium', () => {
+  const hex = color => new Color(color).getHexString()
+  assert.equal(hex(colorByIvChange(0.5, 1)), 'e53c2a')
+  assert.equal(hex(colorByIvChange(-0.5, 1)), '41af74')
+  assert.equal(hex(colorByIvChange(null, 1)), 'c8d6da')
+  assert.equal(hex(colorByMidPrice(0.3, 0, 1)), '39dc91')
+})
+
+test('sparse surfaces retain only populated expiry and strike labels', () => {
+  const snapshot = { ...frame(1, [point(120, 0.3)]), expirations: [front, back] }
+  const map = buildHeatmap(snapshot)
+  assert.deepEqual(map.expiries, [front])
+  assert.deepEqual(map.moneynessLabels, ['120%'])
+  assert.deepEqual(map.cells, [[0.3]])
+  const summary = buildSurfaceSummary(snapshot)
+  assert.equal(summary.expiryCount, 1)
+  assert.match(summary.narrative, /two expiries/)
+  const thin = frame(1, [point(100, 0.2), point(100.04, 0.3), point(101, 0.28)])
+  assert.equal(new Set(buildHeatmap(thin).moneynessLabels).size, 3)
+  assert.equal(buildHeatmap(thin, 1).cells.length, 1)
+})
+
+test('term structure and front IV agree across unsorted expiry rows', () => {
+  const snapshot = frame(1, [point(110, 0.9, back), point(100, 0.25, back), point(99, 0.22)])
+  const term = buildTermStructure(snapshot)
+  assert.deepEqual(term.map(p => p.y), [0.22, 0.25])
+  assert.equal(term[0].y, frontIv(snapshot))
+  assert.equal(term[0].y, buildSurfaceSummary(snapshot).frontAtmIv)
+})
+
+test('scene sample reserves a pin and sparse expiries without exceeding the point budget', () => {
+  const dense = Array.from({ length: 479 }, (_, i) => point(80 + i / 12, 0.2))
+  const sparse = point(100, 0.8, back)
+  const points = [...dense, sparse]
+  const sample = sampleScenePoints(points, { ...points[1] })
+  assert.equal(sample.length, 240)
+  assert.equal(new Set(sample).size, 240)
+  assert.ok(sample.includes(sparse))
+  assert.ok(sample.includes(points[1]))
+  assert.ok(sample.includes(dense[0]) && sample.includes(dense.at(-1)))
+  const missing = point(149, 0.6)
+  assert.equal(sampleScenePoints(points, missing).includes(missing), false)
 })

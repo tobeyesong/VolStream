@@ -61,7 +61,7 @@ export function ReplayPanel({ session, dispatch, simulated, onSwitch }: Props) {
     <aside className="hero-aside replay" aria-label="Surface replay">
       <div className="replay-row">
         <span className="eyebrow">{simulated ? 'Synthetic session' : 'Session replay'}</span>
-        <button className="switch-source" onClick={onSwitch}>{simulated ? 'Return to live' : 'Try sample replay'}</button>
+        <button className="switch-source" onClick={onSwitch}>{import.meta.env.MODE === 'sample' ? 'Open live app' : simulated ? 'Return to live' : 'Try sample replay'}</button>
       </div>
       <div className="replay-row">
         <div>

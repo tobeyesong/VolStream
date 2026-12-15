@@ -1,4 +1,5 @@
 import type { CurvePoint, HeatmapMatrix, SurfacePoint, SurfaceSnapshot, SurfaceSummary } from './types'
+import { pointIdentity } from './replay.ts'
 
 const DEFAULT_BUCKET_COUNT = 10
 const MAX_SCENE_POINTS = 240
@@ -7,14 +8,14 @@ function getFrontExpiry(points: SurfacePoint[]): string {
   return [...new Set(points.map((point) => point.expirationDate))].sort()[0] ?? ''
 }
 
-function getClosestAtmPoint(points: SurfacePoint[]): SurfacePoint | null {
-  if (points.length === 0) {
-    return null
+function expiryRows(points: SurfacePoint[]) {
+  const rows = new Map<string, SurfacePoint[]>()
+  for (const point of points) {
+    const row = rows.get(point.expirationDate)
+    if (row) row.push(point)
+    else rows.set(point.expirationDate, [point])
   }
-
-  return [...points].sort(
-    (left, right) => Math.abs(left.moneyness - 1) - Math.abs(right.moneyness - 1),
-  )[0]
+  return [...rows.entries()].sort(([left], [right]) => left.localeCompare(right))
 }
 
 function average(values: number[]): number {
@@ -80,9 +81,9 @@ function getNearestByMoneyness(points: SurfacePoint[], targetMoneyness: number, 
     return null
   }
 
-  const nearest = [...points].sort(
-    (left, right) => Math.abs(left.moneyness - targetMoneyness) - Math.abs(right.moneyness - targetMoneyness),
-  )[0]
+  const nearest = points.reduce((best, point) =>
+    Math.abs(point.moneyness - targetMoneyness) < Math.abs(best.moneyness - targetMoneyness) ? point : best,
+  )
 
   if (!nearest || Math.abs(nearest.moneyness - targetMoneyness) > tolerance) {
     return null
@@ -94,22 +95,26 @@ function getNearestByMoneyness(points: SurfacePoint[], targetMoneyness: number, 
 export function buildSurfaceSummary(snapshot: SurfaceSnapshot): SurfaceSummary {
   const frontExpiry = getFrontExpiry(snapshot.points)
   const frontPoints = snapshot.points.filter((point) => point.expirationDate === frontExpiry)
-  const frontAtmPoint = getClosestAtmPoint(frontPoints)
+  const frontAtmPoint = getNearestByMoneyness(frontPoints, 1, Infinity)
   const termStructure = buildTermStructure(snapshot)
   const termSlope = termStructure.length > 1 ? termStructure.at(-1)!.y - termStructure[0].y : 0
 
-  let narrative = 'Short-dated and longer-dated volatility are priced in a fairly balanced way.'
-  if (termSlope > 0.04) {
-    narrative = 'Longer-dated implied volatility is priced above the front month, suggesting a firmer back end.'
+  let narrative = 'The nearest strikes at the first and last expiries differ by at most four IV points.'
+  if (termStructure.length < 2) {
+    narrative = 'At least two expiries are needed to compare the term structure.'
+  } else if (!frontAtmPoint || Math.abs(frontAtmPoint.moneyness - 1) > 0.045) {
+    narrative = 'The closest front strike is more than 4.5% from spot. ATM comparisons may be unreliable.'
+  } else if (termSlope > 0.04) {
+    narrative = 'Implied volatility is higher at the last expiry than at the first.'
   } else if (termSlope < -0.04) {
-    narrative = 'Front-month implied volatility is elevated versus later expiries, which usually points to near-term event risk.'
+    narrative = 'Implied volatility is higher at the first expiry than at the last.'
   }
 
   return {
     frontExpiry,
     frontAtmIv: frontAtmPoint?.impliedVol ?? 0,
     pointCount: snapshot.points.length,
-    expiryCount: snapshot.expirations.length,
+    expiryCount: termStructure.length,
     narrative,
   }
 }
@@ -125,7 +130,7 @@ export function buildHeatmap(snapshot: SurfaceSnapshot, bucketCount = DEFAULT_BU
     }
   }
 
-  const expiries = [...snapshot.expirations].sort().slice(0, 6)
+  const expiries = [...new Set(snapshot.points.map(point => point.expirationDate))].sort().slice(0, 6)
   const selectedPoints = snapshot.points.filter((point) => expiries.includes(point.expirationDate))
   const moneynessValues = selectedPoints.map((point) => point.moneyness)
   const ivValues = selectedPoints.map((point) => point.impliedVol)
@@ -133,13 +138,19 @@ export function buildHeatmap(snapshot: SurfaceSnapshot, bucketCount = DEFAULT_BU
   const maxMoneyness = Math.max(...moneynessValues)
   const minIv = Math.min(...ivValues)
   const maxIv = Math.max(...ivValues)
-  const step = bucketCount > 1 ? (maxMoneyness - minMoneyness) / (bucketCount - 1) : 0
-  const bucketLabels = Array.from({ length: bucketCount }, (_, index) => {
-    const value = minMoneyness + step * index
-    return `${(value * 100).toFixed(0)}%`
-  })
+  // Preserve the observed strikes on sparse chains instead of repeating labels.
+  const levels = [...new Set(moneynessValues)].sort((a, b) => a - b)
+  const count = Math.max(1, Math.min(levels.length, Math.floor(bucketCount)))
+  const step = count > 1 ? (maxMoneyness - minMoneyness) / (count - 1) : 0
+  const centers = count === levels.length ? levels :
+    Array.from({ length: count }, (_, i) => minMoneyness + i * step)
+  const labels = (digits: number) => centers.map(value => (value * 100).toFixed(digits) + '%')
+  let bucketLabels = labels(0)
+  for (let digits = 1; digits <= 6 && new Set(bucketLabels).size < count; digits++) {
+    bucketLabels = labels(digits)
+  }
 
-  const buckets: number[][][] = Array.from({ length: bucketCount }, () =>
+  const buckets: number[][][] = Array.from({ length: count }, () =>
     Array.from({ length: expiries.length }, () => [] as number[]),
   )
 
@@ -148,10 +159,9 @@ export function buildHeatmap(snapshot: SurfaceSnapshot, bucketCount = DEFAULT_BU
     if (expiryIndex === -1) {
       continue
     }
-    const bucketIndex =
-      step <= 0
-        ? 0
-        : Math.max(0, Math.min(bucketCount - 1, Math.round((point.moneyness - minMoneyness) / step)))
+    const bucketIndex = count === levels.length
+      ? levels.indexOf(point.moneyness)
+      : step <= 0 ? 0 : clamp(Math.round((point.moneyness - minMoneyness) / step), 0, count - 1)
     buckets[bucketIndex][expiryIndex].push(point.impliedVol)
   }
 
@@ -165,20 +175,7 @@ export function buildHeatmap(snapshot: SurfaceSnapshot, bucketCount = DEFAULT_BU
 }
 
 export function buildTermStructure(snapshot: SurfaceSnapshot): CurvePoint[] {
-  return [...snapshot.expirations]
-    .sort()
-    .map((expirationDate) => {
-      const points = snapshot.points.filter((point) => point.expirationDate === expirationDate)
-      const atmPoint = getClosestAtmPoint(points)
-      return atmPoint
-        ? {
-            label: expirationDate.slice(5),
-            x: atmPoint.timeToExpiry,
-            y: atmPoint.impliedVol,
-          }
-        : null
-    })
-    .filter((point): point is CurvePoint => point !== null)
+  return buildTermStructureForMoneyness(snapshot, 1, Infinity)
 }
 
 export function buildFrontExpirySkew(snapshot: SurfaceSnapshot): CurvePoint[] {
@@ -195,10 +192,8 @@ export function buildTermStructureForMoneyness(
   targetMoneyness: number,
   tolerance = 0.045,
 ): CurvePoint[] {
-  return [...snapshot.expirations]
-    .sort()
-    .map((expirationDate) => {
-      const points = snapshot.points.filter((point) => point.expirationDate === expirationDate)
+  return expiryRows(snapshot.points)
+    .map(([expirationDate, points]) => {
       const nearestPoint = getNearestByMoneyness(points, targetMoneyness, tolerance)
       return nearestPoint
         ? {
@@ -217,11 +212,57 @@ export function buildNotableContracts(snapshot: SurfaceSnapshot): SurfacePoint[]
     .slice(0, 6)
 }
 
-export function sampleScenePoints(points: SurfacePoint[]): SurfacePoint[] {
+export function sampleScenePoints(points: SurfacePoint[], pinned?: SurfacePoint | null): SurfacePoint[] {
   if (points.length <= MAX_SCENE_POINTS) {
     return points
   }
 
-  const step = points.length / MAX_SCENE_POINTS
-  return Array.from({ length: MAX_SCENE_POINTS }, (_, index) => points[Math.floor(index * step)])
+  // Allocate a point per expiry before assigning another to any dense chain.
+  // Reserve the pin explicitly so the scene cannot lose the current contract.
+  const key = pinned && pointIdentity(pinned)
+  const selected = key ? points.find(point => pointIdentity(point) === key) : null
+  const sampled = selected ? [selected] : []
+  const rows = expiryRows(points).map(([, row]) => ({
+    points: row.filter(point => point !== selected).sort((a, b) => a.strike - b.strike),
+    count: 0,
+  }))
+  let remaining = MAX_SCENE_POINTS - sampled.length
+  while (remaining > 0 && rows.some(row => row.count < row.points.length)) {
+    for (const row of rows) {
+      if (row.count < row.points.length) {
+        row.count++
+        if (--remaining === 0) break
+      }
+    }
+  }
+  for (const row of rows) {
+    for (let i = 0; i < row.count; i++) {
+      const fraction = row.count === 1 ? 0.5 : i / (row.count - 1)
+      sampled.push(row.points[Math.round(fraction * (row.points.length - 1))])
+    }
+  }
+  return sampled
+}
+
+// Three r162 requires comma-separated HSL components.
+export function colorByIvChange(change: number | null, maxAbs: number): string {
+  if (change === null) {
+    return '#c8d6da'
+  }
+
+  const ratio = Math.min(Math.abs(change) / Math.max(maxAbs, 0.01), 1)
+  if (change > 0) {
+    return `hsl(${10 - ratio * 8},78%,${62 - ratio * 18}%)`
+  }
+  if (change < 0) {
+    return `hsl(${154 - ratio * 12},46%,${54 - ratio * 14}%)`
+  }
+  return '#dbe7ea'
+}
+
+export function colorByMidPrice(optionPrice: number, minPrice: number, maxPrice: number): string {
+  const span = Math.max(maxPrice - minPrice, 0.001)
+  const ratio = (optionPrice - minPrice) / span
+  const hue = 198 - ratio * 152
+  return `hsl(${hue},70%,${58 - ratio * 12}%)`
 }

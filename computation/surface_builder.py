@@ -15,6 +15,10 @@ from computation.black_scholes import bs_greeks, implied_volatility
 
 logger = logging.getLogger(__name__)
 
+# Preserve the original approximation: expiration is midnight UTC on the
+# date supplied by the feed. Exclude the last 0.001 years (~8.77 hours).
+MIN_EXPIRY_YEARS = 0.001
+
 
 @dataclass
 class SurfacePointData:
@@ -61,14 +65,17 @@ def build_surface(
     """
     try:
         stock = yf.Ticker(ticker)
-        spot = stock.info.get("regularMarketPrice") or stock.info.get("currentPrice")
+        info = stock.info or {}
+        spot = _positive_float(info.get("regularMarketPrice")) or _positive_float(info.get("currentPrice"))
 
         if spot is None:
             hist = stock.history(period="1d")
             if hist.empty:
                 logger.error(f"Could not get spot price for {ticker}")
                 return None
-            spot = float(hist["Close"].iloc[-1])
+            spot = _positive_float(hist["Close"].iloc[-1])
+            if spot is None:
+                return None
 
         expirations = stock.options  # list of date strings
         if not expirations:
@@ -80,10 +87,13 @@ def build_surface(
         valid_expirations: list[str] = []
 
         for exp_str in expirations:
-            exp_date = datetime.strptime(exp_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            try:
+                exp_date = datetime.strptime(exp_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                continue
             T = (exp_date - now).total_seconds() / (365.25 * 24 * 3600)
 
-            if T <= 0.001:  # skip options expiring today/yesterday
+            if T <= MIN_EXPIRY_YEARS:
                 continue
 
             try:
@@ -92,29 +102,32 @@ def build_surface(
                 logger.warning(f"Failed to fetch chain for {ticker} {exp_str}: {e}")
                 continue
 
-            calls = chain.calls
-            if calls.empty:
+            calls = getattr(chain, "calls", None)
+            if calls is None or calls.empty:
                 continue
 
             exp_added = False
             for _, row in calls.iterrows():
-                strike = float(row["strike"])
+                strike = _positive_float(row.get("strike"))
+                if strike is None:
+                    continue
                 moneyness = strike / spot
 
                 # Apply moneyness filter
                 if moneyness < moneyness_min or moneyness > moneyness_max:
                     continue
 
-                # Use mid-price if available, otherwise last price
-                bid = _coerce_float(row.get("bid"))
-                ask = _coerce_float(row.get("ask"))
-                last_price = _coerce_float(row.get("lastPrice"))
-                if bid is not None and ask is not None and bid > 0 and ask > 0:
-                    market_price = (bid + ask) / 2.0
-                else:
-                    market_price = last_price or 0
-
-                if market_price <= 0:
+                # A crossed quote is unusable. Keep a valid last trade as
+                # fallback, and avoid exposing an invalid spread to the UI.
+                bid = _positive_float(row.get("bid"))
+                ask = _positive_float(row.get("ask"))
+                last_price = _positive_float(row.get("lastPrice"))
+                if bid is not None and ask is not None and bid > ask:
+                    bid = ask = None
+                market_price = (
+                    (bid + ask) / 2.0 if bid is not None and ask is not None else last_price
+                )
+                if market_price is None or not np.isfinite(market_price):
                     continue
 
                 iv = implied_volatility(
@@ -126,7 +139,7 @@ def build_surface(
                     q=dividend_yield,
                 )
 
-                if iv is None or iv <= 0 or iv > 3.0:
+                if iv is None or not np.isfinite(iv) or iv <= 0 or iv > 3.0:
                     continue  # discard nonsensical IVs
 
                 greeks = bs_greeks(
@@ -137,6 +150,9 @@ def build_surface(
                     q=dividend_yield,
                     sigma=iv,
                 )
+
+                if not np.isfinite(greeks["delta"]) or not np.isfinite(greeks["gamma"]):
+                    continue
 
                 points.append(SurfacePointData(
                     strike=strike,
@@ -186,10 +202,15 @@ def build_surface(
 def _coerce_float(value: object) -> float | None:
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
     return parsed if np.isfinite(parsed) else None
+
+
+def _positive_float(value: object) -> float | None:
+    parsed = _coerce_float(value)
+    return parsed if parsed is not None and parsed > 0 else None
 
 
 def _coerce_int(value: object) -> int | None:
@@ -202,7 +223,7 @@ def _coerce_text(value: object) -> str | None:
         return None
 
     text = str(value).strip()
-    if not text or text.lower() in {"nan", "nat", "none"}:
+    if not text or text.lower() in {"nan", "nat", "none", "<na>"}:
         return None
     return text
 
@@ -211,21 +232,16 @@ def _serialize_timestamp(value: object) -> str | None:
     if value is None:
         return None
 
-    if hasattr(value, "to_pydatetime"):
-        value = value.to_pydatetime()
-
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
+    try:
+        if hasattr(value, "to_pydatetime"):
+            value = value.to_pydatetime()
+        if isinstance(value, datetime) and value.tzinfo is None:
             value = value.replace(tzinfo=timezone.utc)
-        return value.isoformat()
-
-    if hasattr(value, "isoformat"):
-        try:
-            return value.isoformat()
-        except TypeError:
-            pass
-
-    return _coerce_text(value)
+        if hasattr(value, "isoformat"):
+            return _coerce_text(value.isoformat())
+        return _coerce_text(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def compute_incremental_update(

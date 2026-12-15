@@ -33,6 +33,16 @@ Choose **Try sample replay** or open `/?demo=1` to explore 24 simulated frames w
 - Choose **CSV** for all contracts in the displayed frame, including the source, UTC timestamps, IV percentage and signed changes in percentage points.
 - **Latest** resumes following the feed. Each live ticker keeps up to 60 frames in tab memory. Changing tickers or reloading resets the history. Switching to the sample pauses live requests and preserves that session until you switch back.
 
+### Replay deployment and request limits
+
+Run `npm run build:sample` in `frontend/` to publish the standalone simulated replay. Place `index.html`, `logo-mark.svg` and `assets/` from `dist-sample/` together on a static host. That build never polls a market feed. Its live button opens the separate Railway app.
+
+The browser matches contracts by symbol, falling back to expiry and strike for rows without symbols. The export includes `contract_symbol`. Use the arrow keys and Enter to choose a search result. An exact ticker takes precedence over a substring in a company name.
+
+Each API worker shares builds for the same symbol. It keeps at most 16 successful snapshots for 10 seconds and preserves their timestamps. Four distinct builds can run concurrently. Requests time out after 25 seconds and the client abandons stalled responses after 28 seconds, before the next 30-second poll. A blocked provider call holds its slot until it exits. Invalid strikes are skipped. Crossed quotes fall back to the last trade when available. The solver uses UTC midnight on the expiry date and skips maturities within 0.001 years of that cutoff.
+
+Run `python -m unittest discover -s tests -v` in the repository root with the dependencies installed. Tests use a mock provider.
+
 ## Stack
 
 - Python for market-data fetch, IV calculation, API, and legacy gRPC support

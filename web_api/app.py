@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+from collections import OrderedDict
 from pathlib import Path
+from time import monotonic
 
 import yfinance as yf
 from fastapi import FastAPI, HTTPException, Query
@@ -221,22 +224,97 @@ def search_instruments_endpoint(
     return search_instruments(query=q, limit=limit)
 
 
-@app.get("/api/surface/{ticker}", response_model=SurfaceSnapshotOut)
-def get_surface(ticker: str) -> SurfaceSnapshotOut:
+def _build_payload(ticker: str) -> SurfaceSnapshotOut | None:
+    """Run the blocking feed, solver and model conversion together off-loop."""
     config = load_config()
     defaults = config["defaults"]
     snapshot = build_surface(
-        ticker=ticker.upper(),
+        ticker=ticker,
         risk_free_rate=defaults["risk_free_rate"],
         dividend_yield=defaults["dividend_yield"],
         moneyness_min=defaults["moneyness_min"],
         moneyness_max=defaults["moneyness_max"],
     )
 
-    if snapshot is None:
-        raise HTTPException(status_code=404, detail=f"No option surface available for {ticker.upper()}")
-
+    if snapshot is None or not snapshot.points:
+        return None
     return snapshot_payload(snapshot)
+
+
+class SurfaceCache:
+    """One cache per ASGI worker. Only its event loop mutates these maps."""
+
+    def __init__(
+        self,
+        *,
+        ttl: float = 10.0,
+        capacity: int = 16,
+        max_builds: int = 4,
+        timeout: float = 25.0,
+    ) -> None:
+        self.ttl = ttl
+        self.capacity = capacity
+        self.max_builds = max_builds
+        self.timeout = timeout
+        self._ready: OrderedDict[str, tuple[float, SurfaceSnapshotOut]] = OrderedDict()
+        self._pending: dict[str, tuple[float, asyncio.Task]] = {}
+
+    def _complete(self, symbol: str, task: asyncio.Task) -> None:
+        deadline, _ = self._pending.pop(symbol)
+        # Observe errors even if every HTTP client disconnected before completion.
+        if task.cancelled() or task.exception() is not None:
+            return
+        payload = task.result()
+        now = monotonic()
+        if payload is None or now >= deadline:
+            return
+        self._ready[symbol] = (now + self.ttl, payload)
+        if len(self._ready) > self.capacity:
+            self._ready.popitem(last=False)
+
+    async def get(self, symbol: str) -> SurfaceSnapshotOut:
+        cached = self._ready.get(symbol)
+        if cached is not None:
+            expires, payload = cached
+            if monotonic() < expires:
+                self._ready.move_to_end(symbol)
+                return payload
+            del self._ready[symbol]
+
+        # No await between lookup and registration. Duplicate requests share
+        # a single worker thread and the same deadline, even at capacity.
+        if symbol not in self._pending:
+            if len(self._pending) >= self.max_builds:
+                raise HTTPException(503, "Surface builders busy", headers={"Retry-After": "2"})
+            task = asyncio.create_task(asyncio.to_thread(_build_payload, symbol))
+            self._pending[symbol] = (monotonic() + self.timeout, task)
+            task.add_done_callback(lambda completed: self._complete(symbol, completed))
+
+        deadline, task = self._pending[symbol]
+        try:
+            # A timeout cannot stop a blocking library call. Keep its slot until
+            # it exits so retries cannot create an unbounded queue of work.
+            payload = await asyncio.wait_for(asyncio.shield(task), timeout=deadline - monotonic())
+        except asyncio.TimeoutError:
+            raise HTTPException(504, "Surface request timed out") from None
+        except Exception as exc:
+            logger.warning("Surface build failed for %s: %s", symbol, exc)
+            raise HTTPException(502, "Surface provider unavailable") from exc
+
+        if payload is None:
+            raise HTTPException(404, f"No option surface available for {symbol}")
+        return payload
+
+
+surface_cache = SurfaceCache()
+
+
+@app.get("/api/surface/{ticker}", response_model=SurfaceSnapshotOut)
+async def get_surface(ticker: str) -> SurfaceSnapshotOut:
+    symbol = ticker.strip().upper()
+    if not symbol or len(symbol) > 32:
+        raise HTTPException(422, "Invalid ticker")
+    return await surface_cache.get(symbol)
 
 
 if FRONTEND_DIST_PATH.exists():

@@ -357,6 +357,7 @@ td {
   transition: background-color 0.18s ease;
 }
 
+.search-result[aria-selected="true"],
 .search-result:hover {
   background: rgba(106, 214, 209, 0.08);
 }
