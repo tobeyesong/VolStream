@@ -10,6 +10,7 @@ import {
 import { BufferAttribute, BufferGeometry, Color, DoubleSide, Line, LineBasicMaterial, Vector3 } from 'three'
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib'
 
+import { pointIdentity as pointKey } from '../replay'
 import type { SurfaceHoverPoint, SurfacePoint } from '../types'
 
 type SurfaceSceneProps = {
@@ -54,10 +55,6 @@ const MAX_BRIDGE_GAP = 0.09
 const MONEYNESS_GRID_LEVELS = [80, 90, 100, 110, 120]
 const SURFACE_HEIGHT = 5.2
 const TICK_MARK_HEIGHT = 0.025
-
-function pointKey(point: SurfacePoint): string {
-  return `${point.expirationDate}:${point.strike.toFixed(2)}`
-}
 
 function formatExpiryLabel(expirationDate: string): string {
   const parsedDate = new Date(`${expirationDate}T00:00:00`)
@@ -699,8 +696,9 @@ export function SurfaceScene({
   const referenceHeight = referenceIv !== null ? referenceIv * heightScale : null
   const initialView = buildCameraView('canonical', bounds)
   const colorLegendLabel = hasPreviousSurface ? 'Color: IV change vs prior snapshot' : 'Color: option premium'
-  const webglReady = supportsWebGL()
-  const highlightPoint = hoveredScenePoint ?? selectedPoint
+  const webglReady = useMemo(() => supportsWebGL(), [])
+  const highlightPoint = (hoveredScenePoint &&
+    points.find(point => pointKey(point) === pointKey(hoveredScenePoint))) || selectedPoint
   const highlightExpiryCurve = useMemo(
     () =>
       highlightPoint
@@ -719,12 +717,6 @@ export function SurfaceScene({
     () => (highlightPoint ? buildVerticalGuide(highlightPoint, expiryIndexByDate, heightScale) : null),
     [expiryIndexByDate, heightScale, highlightPoint],
   )
-
-  useEffect(() => {
-    if (!selectedPoint) {
-      setHoveredScenePoint(null)
-    }
-  }, [selectedPoint])
 
   function requestCameraPreset(preset: CameraPreset) {
     setCameraPreset(preset)

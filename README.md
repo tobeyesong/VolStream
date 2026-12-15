@@ -24,6 +24,15 @@ The older gRPC server/client flow is still in the repo, but the web app is the m
   - highest-IV contracts table
   - lazy-loaded React Three Fiber scene
 
+## Session replay
+
+Choose **Try sample replay** or open `/?demo=1` to explore 24 simulated frames without requesting market data. The fictional DEMO symbol has six expiries, 21 strikes per expiry and an IV spike around frame 11. The prices are illustrative. Volume, trades and Greeks are left blank.
+
+- Drag the front ATM IV chart, use its arrow keys, or press Play. The map, curves, 3D view and contract list follow the same frame.
+- Pin a contract to track its strike and expiration across frames. The prior wireframe and change figures use matching contracts from the preceding snapshot. Front ATM IV follows the nearest strike at each frame.
+- Choose **CSV** for all contracts in the displayed frame, including the source, UTC timestamps, IV percentage and signed changes in percentage points.
+- **Latest** resumes following the feed. Each live ticker keeps up to 60 frames in tab memory. Changing tickers or reloading resets the history. Switching to the sample pauses live requests and preserves that session until you switch back.
+
 ## Stack
 
 - Python for market-data fetch, IV calculation, API, and legacy gRPC support
@@ -136,4 +145,7 @@ make client TICKER=TSLA
 
 - Yahoo Finance is useful for prototyping, but it is not a production-grade market data feed.
 - Availability and latency depend on the upstream Yahoo endpoints.
-- There is no automated test suite in the repo yet.
+
+## Frontend checks
+
+With Node 22.13+ and dependencies installed, run `npm test`, `npm run lint` and `npm run build` inside `frontend/`. The replay tests use synthetic fixtures and do not query an upstream provider.

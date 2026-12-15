@@ -2,7 +2,8 @@ import {
   Fragment,
   Suspense,
   lazy,
-  startTransition,
+  useReducer,
+  useMemo,
   useDeferredValue,
   useEffect,
   useLayoutEffect,
@@ -10,6 +11,8 @@ import {
   useState,
   type FormEvent,
 } from 'react'
+import { ReplayPanel } from './components/ReplayPanel'
+import { frameIndex, pointIdentity, sampleSession, updateSession, type Session } from './replay'
 import { createPortal } from 'react-dom'
 
 import { fetchConfiguredInstruments, fetchSurface, searchInstruments } from './api'
@@ -72,6 +75,7 @@ function formatTimestamp(timestampMs: number): string {
     day: 'numeric',
     hour: 'numeric',
     minute: '2-digit',
+    second: '2-digit',
   }).format(timestampMs)
 }
 
@@ -183,10 +187,6 @@ function findMatchingInstrument(query: string, instruments: Instrument[]): Instr
   )
 }
 
-function pointIdentity(point: Pick<SurfacePoint, 'expirationDate' | 'strike'>): string {
-  return `${point.expirationDate}:${point.strike.toFixed(2)}`
-}
-
 function buildHoverPoint(point: SurfacePoint, previousPointMap: Map<string, SurfacePoint>): SurfaceHoverPoint {
   const previousPoint = previousPointMap.get(pointIdentity(point))
 
@@ -194,21 +194,6 @@ function buildHoverPoint(point: SurfacePoint, previousPointMap: Map<string, Surf
     ...point,
     ivChange: previousPoint ? (point.impliedVol - previousPoint.impliedVol) * 100 : null,
   }
-}
-
-function selectInstrument(
-  instrument: Instrument,
-  setSelectedTicker: (ticker: string) => void,
-  setSearchQuery: (query: string) => void,
-  setSearchFocused: (focused: boolean) => void,
-  setHoveredPoint: (point: SurfaceHoverPoint | null) => void,
-  setSelectedPoint: (point: SurfaceHoverPoint | null) => void,
-) {
-  setSelectedTicker(instrument.ticker)
-  setSearchQuery('')
-  setSearchFocused(false)
-  setHoveredPoint(null)
-  setSelectedPoint(null)
 }
 
 type FeedHealth = {
@@ -655,8 +640,44 @@ function ContractDetailPanel({
 }
 
 function App() {
+  const [liveTicker, setLiveTicker] = useState('AAPL')
+  const [simulated, setSimulated] = useState(() => new URLSearchParams(location.search).get('demo') === '1')
+
+  function setMode(demo: boolean) {
+    const url = new URL(location.href)
+    if (demo) url.searchParams.set('demo', '1')
+    else url.searchParams.delete('demo')
+    history.replaceState(null, '', url)
+    setSimulated(demo)
+  }
+
+  return (
+    <Desk
+      key={liveTicker}
+      selectedTicker={simulated ? 'DEMO' : liveTicker}
+      simulated={simulated}
+      switchMode={() => setMode(!simulated)}
+      selectTicker={setLiveTicker}
+    />
+  )
+}
+
+const emptySession: Session = { frames: [], cursor: null }
+
+function Desk({ selectedTicker, simulated, switchMode, selectTicker }: {
+  selectedTicker: string
+  simulated: boolean
+  switchMode: () => void
+  selectTicker: (ticker: string) => void
+}) {
   const [configuredInstruments, setConfiguredInstruments] = useState<Instrument[]>([])
-  const [selectedTicker, setSelectedTicker] = useState('AAPL')
+  const [live, record] = useReducer(updateSession, emptySession)
+  const [sample, scrubSample] = useReducer(updateSession, undefined, sampleSession)
+  const session = simulated ? sample : live
+  const index = frameIndex(session)
+  const surface = session.frames[index] ?? null
+  const previousSurface = session.frames[index - 1] ?? null
+  const reviewing = session.cursor !== null
   const [surfaceRefreshNonce, setSurfaceRefreshNonce] = useState(0)
   const [activeSection, setActiveSection] = useState<NavSectionId>(() => {
     if (typeof window === 'undefined') {
@@ -668,24 +689,17 @@ function App() {
   const [searchResults, setSearchResults] = useState<Instrument[]>([])
   const [searchFocused, setSearchFocused] = useState(false)
   const [searchBusy, setSearchBusy] = useState(false)
-  const [surface, setSurface] = useState<SurfaceSnapshot | null>(null)
-  const [previousSurface, setPreviousSurface] = useState<SurfaceSnapshot | null>(null)
   const [surfaceError, setSurfaceError] = useState<string | null>(null)
   const [surfaceLoading, setSurfaceLoading] = useState(false)
   const [surfaceRefreshing, setSurfaceRefreshing] = useState(false)
   const [lastSuccessfulRefreshMs, setLastSuccessfulRefreshMs] = useState<number | null>(null)
   const [consecutiveSurfaceFailures, setConsecutiveSurfaceFailures] = useState(0)
-  const [hoveredPoint, setHoveredPoint] = useState<SurfaceHoverPoint | null>(null)
-  const [selectedPoint, setSelectedPoint] = useState<SurfaceHoverPoint | null>(null)
+  const [preview, setHoveredPoint] = useState<SurfaceHoverPoint | null>(null)
+  const [pinnedKey, setPinnedKey] = useState<string | null>(null)
   const [searchOverlayRect, setSearchOverlayRect] = useState<SearchOverlayRect | null>(null)
   const searchWrapRef = useRef<HTMLDivElement | null>(null)
-  const surfaceRef = useRef<SurfaceSnapshot | null>(null)
   const deferredQuery = useDeferredValue(searchQuery.trim())
   const [feedClockMs, setFeedClockMs] = useState(() => Date.now())
-
-  useEffect(() => {
-    surfaceRef.current = surface
-  }, [surface])
 
   useEffect(() => {
     const syncActiveSection = () => {
@@ -699,6 +713,7 @@ function App() {
   }, [])
 
   useEffect(() => {
+    if (simulated) return
     const controller = new AbortController()
 
     async function loadConfiguredInstruments() {
@@ -706,11 +721,6 @@ function App() {
         const instruments = await fetchConfiguredInstruments(controller.signal)
         setConfiguredInstruments(instruments)
         setSearchResults(instruments.slice(0, 6))
-        setSelectedTicker((currentTicker) =>
-          instruments.length > 0 && !instruments.some((instrument) => instrument.ticker === currentTicker)
-            ? instruments[0].ticker
-            : currentTicker,
-        )
       } catch (error) {
         if (error instanceof DOMException && error.name === 'AbortError') {
           return
@@ -722,10 +732,10 @@ function App() {
     void loadConfiguredInstruments()
 
     return () => controller.abort()
-  }, [])
+  }, [simulated])
 
   useEffect(() => {
-    if (!deferredQuery) {
+    if (simulated || !deferredQuery) {
       setSearchBusy(false)
       setSearchResults(configuredInstruments.slice(0, 6))
       return
@@ -750,7 +760,7 @@ function App() {
       controller.abort()
       window.clearTimeout(timeoutId)
     }
-  }, [configuredInstruments, deferredQuery])
+  }, [configuredInstruments, deferredQuery, simulated])
 
   useLayoutEffect(() => {
     if (!searchFocused) {
@@ -789,28 +799,31 @@ function App() {
   }, [searchFocused, searchQuery, searchResults.length, searchBusy, configuredInstruments.length])
 
   useEffect(() => {
+    if (simulated) return
+    const controller = new AbortController()
     let active = true
+    let busy = false
 
     async function loadSurface(isInitialLoad: boolean) {
+      if (busy) return
+      busy = true
       setSurfaceRefreshing(true)
       if (isInitialLoad) {
         setSurfaceLoading(true)
       }
 
       try {
-        const nextSurface = await fetchSurface(selectedTicker)
+        const nextSurface = await fetchSurface(selectedTicker, controller.signal)
         if (!active) {
           return
         }
         const completedAt = Date.now()
-        const priorSurface = surfaceRef.current
-        startTransition(() => {
-          setPreviousSurface(priorSurface && priorSurface.ticker === nextSurface.ticker ? priorSurface : null)
-          setSurface(nextSurface)
-          setSurfaceError(null)
-          setHoveredPoint(null)
-          setSelectedPoint(null)
-        })
+        if (!nextSurface.points.length || nextSurface.ticker !== selectedTicker) {
+          throw new Error('No matching surface data received.')
+        }
+        record({ type: 'receive', frame: nextSurface })
+        setSurfaceError(null)
+        setHoveredPoint(null)
         setLastSuccessfulRefreshMs(completedAt)
         setConsecutiveSurfaceFailures(0)
       } catch (error) {
@@ -820,6 +833,7 @@ function App() {
         setSurfaceError(error instanceof Error ? error.message : 'Unable to load the surface.')
         setConsecutiveSurfaceFailures((current) => current + 1)
       } finally {
+        busy = false
         if (active) {
           setSurfaceRefreshing(false)
           if (isInitialLoad) {
@@ -836,9 +850,10 @@ function App() {
 
     return () => {
       active = false
+      controller.abort()
       window.clearInterval(intervalId)
     }
-  }, [selectedTicker, surfaceRefreshNonce])
+  }, [selectedTicker, surfaceRefreshNonce, simulated])
 
   useEffect(() => {
     const intervalId = window.setInterval(() => {
@@ -853,6 +868,12 @@ function App() {
     searchResults.find((instrument) => instrument.ticker === selectedTicker) ??
     null
 
+  const previousPointMap = useMemo(() =>
+    new Map((previousSurface?.points ?? []).map(point => [pointIdentity(point), point])), [previousSurface])
+  const hovered = preview && surface?.points.find(point => pointIdentity(point) === pointIdentity(preview))
+  const hoveredPoint = hovered ? buildHoverPoint(hovered, previousPointMap) : null
+  const pinned = pinnedKey ? surface?.points.find(point => pointIdentity(point) === pinnedKey) : null
+  const selectedPoint = pinned ? buildHoverPoint(pinned, previousPointMap) : null
   const summary = surface ? buildSurfaceSummary(surface) : null
   const heatmap = surface ? buildHeatmap(surface) : null
   const crossSectionAnchor = selectedPoint
@@ -863,11 +884,12 @@ function App() {
     ? (crossSectionAnchor ? buildSkewForExpiry(surface, crossSectionAnchor.expirationDate) : buildFrontExpirySkew(surface))
     : []
   const notableContracts = surface ? buildNotableContracts(surface) : []
-  const scenePoints = surface ? sampleScenePoints(surface.points) : []
-  const previousScenePoints = previousSurface ? sampleScenePoints(previousSurface.points) : []
-  const previousPointMap = new Map((previousSurface?.points ?? []).map((point) => [pointIdentity(point), point]))
+  const scenePoints = useMemo(() => surface ? sampleScenePoints(surface.points) : [], [surface])
+  // Use the same contract identities on both sides of the 3D comparison.
+  const previousScenePoints = useMemo(() => scenePoints.flatMap(point =>
+    previousPointMap.get(pointIdentity(point)) ?? []), [scenePoints, previousPointMap])
   const searchPanelVisible = searchFocused
-  const surfacePending = surfaceLoading && !surface
+  const surfacePending = !simulated && surfaceLoading && !surface
   const selectedPointKey = selectedPoint ? pointIdentity(selectedPoint) : null
   const hoveredPointKey = hoveredPoint ? pointIdentity(hoveredPoint) : null
   const previewPointKey = hoveredPointKey && hoveredPointKey !== selectedPointKey ? hoveredPointKey : null
@@ -886,12 +908,22 @@ function App() {
     consecutiveSurfaceFailures,
     lastSuccessfulRefreshMs,
     nowMs: feedClockMs,
-    surface,
+    surface: live.frames.at(-1) ?? null,
     surfaceError,
     surfaceLoading,
     surfaceRefreshing,
   })
-  const heroStatus = surfaceError && !surface ? surfaceError : feedHealth.detail
+  const heroStatus = simulated ? 'All prices and volatility figures in this demo are illustrative.' : feedHealth.detail
+  const modeLabel = simulated ? 'Simulated' : reviewing ? 'Replay' : feedHealth.label
+  const displayedTime = surface ? formatTimestamp(surface.timestampMs) : 'Awaiting snapshot'
+
+  function changeSource() {
+    setPinnedKey(null)
+    setHoveredPoint(null)
+    setSearchFocused(false)
+    setSearchQuery('')
+    switchMode()
+  }
 
   function handleSearchSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -900,7 +932,8 @@ function App() {
     if (!query) {
       setSearchFocused(false)
       setHoveredPoint(null)
-      setSelectedPoint(null)
+      setPinnedKey(null)
+      record({ type: 'latest' })
       setSurfaceRefreshNonce((current) => current + 1)
       setActiveSection('surface-lab')
       scrollToSection('surface-lab')
@@ -913,12 +946,7 @@ function App() {
       null
 
     if (candidate) {
-      selectInstrument(candidate, setSelectedTicker, setSearchQuery, setSearchFocused, setHoveredPoint, setSelectedPoint)
-      setSurfaceRefreshNonce((current) => current + 1)
-      setActiveSection('surface-lab')
-      window.requestAnimationFrame(() => {
-        scrollToSection('surface-lab')
-      })
+      handleSearchSelect(candidate)
       return
     }
 
@@ -928,7 +956,12 @@ function App() {
   }
 
   function handleSearchSelect(instrument: Instrument) {
-    selectInstrument(instrument, setSelectedTicker, setSearchQuery, setSearchFocused, setHoveredPoint, setSelectedPoint)
+    setSearchQuery('')
+    setSearchFocused(false)
+    setHoveredPoint(null)
+    setPinnedKey(null)
+    record({ type: 'latest' })
+    selectTicker(instrument.ticker)
     setSurfaceRefreshNonce((current) => current + 1)
     setActiveSection('surface-lab')
     window.requestAnimationFrame(() => {
@@ -942,14 +975,12 @@ function App() {
 
   function pinContract(point: SurfacePoint | null) {
     if (!point) {
-      setSelectedPoint(null)
+      setPinnedKey(null)
       return
     }
 
     const nextPointKey = pointIdentity(point)
-    setSelectedPoint((current) =>
-      current && pointIdentity(current) === nextPointKey ? null : buildHoverPoint(point, previousPointMap),
-    )
+    setPinnedKey(current => current === nextPointKey ? null : nextPointKey)
   }
 
   return (
@@ -961,7 +992,7 @@ function App() {
           </div>
           <div>
             <span className="brand-name">VolStream</span>
-            <p>Live volatility desk</p>
+            <p>Volatility explorer</p>
           </div>
         </div>
 
@@ -981,14 +1012,13 @@ function App() {
 
         <section className="chrome-status">
           <div className="chrome-status-copy">
-            <span className="eyebrow">Live selection</span>
+            <span className="eyebrow">{modeLabel}</span>
             <strong>{selectedTicker}</strong>
-            <p>{surface ? `Updated ${formatTimestamp(surface.timestampMs)}` : 'Waiting for live surface'}</p>
+            <p>{displayedTime}</p>
           </div>
           <div className="chrome-pill-group">
-            <span className="hero-pill">Yahoo Finance source</span>
-            <span className="hero-pill">30s poll</span>
-            <span className={`hero-pill hero-pill-health hero-pill-health-${feedHealth.tone}`}>{feedHealth.label}</span>
+            <span className="hero-pill">{simulated ? 'Sample data' : 'Yahoo Finance · 30s poll'}</span>
+            <span className={`hero-pill hero-pill-health hero-pill-health-${simulated || reviewing ? 'warning' : feedHealth.tone}`}>{modeLabel}</span>
           </div>
         </section>
       </header>
@@ -996,97 +1026,65 @@ function App() {
       <main className="app-frame">
         <section className="hero-panel" id="overview">
           <div className="hero-copy">
-            <span className="eyebrow">Live volatility desk</span>
-            <h1>Read the surface without fighting the layout.</h1>
+            <span className="eyebrow">{simulated ? 'Synthetic example' : activeInstrument?.name ?? selectedTicker}</span>
+            <h1>Volatility over time</h1>
             <p className="hero-copy-text">
-              Search a ticker, scan the surface map, then move into a wider shape lab and pin the contracts that
-              deserve a second look.
+              {simulated
+                ? 'A burst of volatility hits the shortest expiries first. Scrub through 24 simulated snapshots and follow the change from the heatmap to the 3D surface.'
+                : 'Search for a ticker, pin a contract and replay the session to see how its implied volatility changed.'}
             </p>
 
-            <form
-              className={`mt-[1.35rem] grid max-w-[43rem] gap-2.5 ${searchPanelVisible ? 'relative z-[1705]' : ''}`}
-              onSubmit={handleSearchSubmit}
-            >
-              <label className="mb-1 block text-[0.72rem] uppercase tracking-[0.12em] text-white/64" htmlFor="ticker-search">
-                Search ticker or company
-              </label>
-              <div
-                ref={searchWrapRef}
-                className={`flex items-stretch gap-0 ${searchPanelVisible ? 'relative z-[1706]' : ''}`}
+            {!simulated && (
+              <form
+                className={`mt-[1.35rem] grid max-w-[43rem] gap-2.5 ${searchPanelVisible ? 'relative z-[1705]' : ''}`}
+                onSubmit={handleSearchSubmit}
               >
-                <div className="relative min-w-0 flex-1 basis-[30rem]">
-                  <input
-                    id="ticker-search"
-                    autoComplete="off"
-                    className="search-input min-h-[3.35rem] w-full min-w-0 rounded-l-[1.1rem] rounded-r-none border border-r-0 border-white/18 bg-[#2b3138] px-[1.15rem] py-[0.95rem] text-white caret-[#dff8f8] shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_10px_24px_rgba(1,8,10,0.18)] outline-none placeholder:text-white/95 focus:border-cyan-300/45 focus:ring-4 focus:ring-cyan-300/10"
-                    aria-expanded={searchPanelVisible}
-                    aria-haspopup="listbox"
-                    aria-controls="ticker-search-results"
-                    onBlur={() => window.setTimeout(() => setSearchFocused(false), 120)}
-                    onChange={(event) => setSearchQuery(event.target.value)}
-                    onFocus={() => setSearchFocused(true)}
-                    placeholder="AAPL, SPY, Tesla, Apple..."
-                    value={searchQuery}
-                  />
-                </div>
-                <button
-                  className="min-h-[3.35rem] shrink-0 whitespace-nowrap rounded-l-none rounded-r-[1.1rem] border border-white/18 bg-[linear-gradient(180deg,rgba(20,52,58,0.98),rgba(9,21,25,0.98))] px-5 text-sm font-semibold tracking-[0.01em] text-white shadow-[0_20px_34px_rgba(1,8,10,0.3),inset_0_1px_0_rgba(255,255,255,0.05)] transition hover:-translate-y-px hover:border-cyan-300/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-cyan-300/80 sm:px-6 sm:text-base"
-                  type="submit"
+                <label className="mb-1 block text-[0.72rem] uppercase tracking-[0.12em] text-white/64" htmlFor="ticker-search">
+                  Search ticker or company
+                </label>
+                <div
+                  ref={searchWrapRef}
+                  className={`flex items-stretch gap-0 ${searchPanelVisible ? 'relative z-[1706]' : ''}`}
                 >
-                  Inspect Surface
-                </button>
-              </div>
-            </form>
+                  <div className="relative min-w-0 flex-1 basis-[30rem]">
+                    <input
+                      id="ticker-search"
+                      autoComplete="off"
+                      className="search-input min-h-[3.35rem] w-full min-w-0 rounded-l-[1.1rem] rounded-r-none border border-r-0 border-white/18 bg-[#2b3138] px-[1.15rem] py-[0.95rem] text-white caret-[#dff8f8] shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_10px_24px_rgba(1,8,10,0.18)] outline-none placeholder:text-white/95 focus:border-cyan-300/45 focus:ring-4 focus:ring-cyan-300/10"
+                      aria-expanded={searchPanelVisible}
+                      aria-haspopup="listbox"
+                      aria-controls="ticker-search-results"
+                      onBlur={() => window.setTimeout(() => setSearchFocused(false), 120)}
+                      onChange={(event) => setSearchQuery(event.target.value)}
+                      onFocus={() => setSearchFocused(true)}
+                      placeholder="AAPL, SPY, Tesla, Apple..."
+                      value={searchQuery}
+                    />
+                  </div>
+                  <button
+                    className="min-h-[3.35rem] shrink-0 whitespace-nowrap rounded-l-none rounded-r-[1.1rem] border border-white/18 bg-[linear-gradient(180deg,rgba(20,52,58,0.98),rgba(9,21,25,0.98))] px-5 text-sm font-semibold tracking-[0.01em] text-white shadow-[0_20px_34px_rgba(1,8,10,0.3),inset_0_1px_0_rgba(255,255,255,0.05)] transition hover:-translate-y-px hover:border-cyan-300/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-cyan-300/80 sm:px-6 sm:text-base"
+                    type="submit"
+                  >
+                    Inspect Surface
+                  </button>
+                </div>
+              </form>
+            )}
 
-            <p className={`hero-note ${surfaceError ? 'hero-note-error' : ''}`}>{heroStatus}</p>
-
-            <div className="hero-pill-group">
-              <span className="hero-pill">Ticker {selectedTicker}</span>
-              <span className="hero-pill">{surface ? `Updated ${formatTimestamp(surface.timestampMs)}` : 'Awaiting snapshot'}</span>
-              {summary?.frontExpiry ? <span className="hero-pill">Front expiry {summary.frontExpiry}</span> : null}
+            <p className="hero-note">{heroStatus}</p>
+            <div className="replay-context">
+              <strong>{selectedTicker} · {displayedTime}</strong>
+              <a href="#surface-lab">View map ↓</a>
+              <a href="#surface-scene">Open 3D lab ↓</a>
             </div>
           </div>
-
-          <aside className="hero-aside card">
-            <span className="eyebrow">Current snapshot</span>
-            <h3>{activeInstrument ? activeInstrument.name : selectedTicker}</h3>
-            <p className="selection-copy">
-              {activeInstrument?.exchange ? `${activeInstrument.exchange} · ` : ''}
-              {activeInstrument?.instrumentType ?? 'Yahoo Finance option chain'}
-            </p>
-
-            <div className="info-stack">
-              <div>
-                <span>Spot</span>
-                <strong>{surface ? formatCurrency(surface.spotPrice) : '—'}</strong>
-              </div>
-              <div>
-                <span>Front ATM IV</span>
-                <strong>{summary ? formatPercent(summary.frontAtmIv) : '—'}</strong>
-              </div>
-              <div>
-                <span>Expiries</span>
-                <strong>{summary ? String(summary.expiryCount) : '—'}</strong>
-              </div>
-              <div>
-                <span>Surface points</span>
-                <strong>{summary ? String(summary.pointCount) : '—'}</strong>
-              </div>
-              <div>
-                <span>Feed health</span>
-                <strong>{feedHealth.label}</strong>
-              </div>
-            </div>
-
-            <p className="hero-aside-note">
-              {summary?.narrative ?? 'Select a ticker to generate the surface brief.'}
-            </p>
-          </aside>
+          <ReplayPanel key={simulated ? 'sample' : 'live'} session={session}
+            dispatch={simulated ? scrubSample : record} simulated={simulated} onSwitch={changeSource}/>
         </section>
 
         <section className="stats-grid">
           <StatCard
-            detail="Underlying last trade"
+            detail={simulated ? "Simulated underlying" : "Underlying last trade"}
             label="Spot price"
             value={surface ? formatCurrency(surface.spotPrice) : '—'}
           />
@@ -1107,57 +1105,7 @@ function App() {
           />
         </section>
 
-        {surfaceError ? <section className="error-banner">{surfaceError}</section> : null}
-
-        <section className="brief-grid">
-          <section className="card brief-card">
-            <span className="eyebrow">Selection</span>
-            <h3>{selectedTicker}</h3>
-            <p className="selection-copy">{activeInstrument?.name ?? 'Yahoo Finance live option chain'}</p>
-            <div className="info-stack">
-              <div>
-                <span>Source</span>
-                <strong>Yahoo Finance</strong>
-              </div>
-              <div>
-                <span>Refresh</span>
-                <strong>30s UI poll</strong>
-              </div>
-              <div>
-                <span>Front read</span>
-                <strong>{summary?.frontExpiry ?? 'Awaiting snapshot'}</strong>
-              </div>
-            </div>
-          </section>
-
-          <section className="card brief-card">
-            <span className="eyebrow">How to read this</span>
-            <h3>Start wide, then drill in.</h3>
-            <ol className="read-path">
-              <li>
-                <span>1</span>
-                <div>
-                  <strong>Scan the surface map</strong>
-                  <p>Look for higher-IV pockets across expiry and moneyness before inspecting individual contracts.</p>
-                </div>
-              </li>
-              <li>
-                <span>2</span>
-                <div>
-                  <strong>Use the shape lab</strong>
-                  <p>Rotate the widened 3D surface to confirm curvature, skew, and whether outliers are persistent.</p>
-                </div>
-              </li>
-              <li>
-                <span>3</span>
-                <div>
-                  <strong>Pin the richest contracts</strong>
-                  <p>Use the contract cards to preview or pin standout points without hunting in a separate side rail.</p>
-                </div>
-              </li>
-            </ol>
-          </section>
-        </section>
+        {!simulated && surfaceError ? <section className="error-banner">{surfaceError}</section> : null}
 
         <section className="dashboard-grid">
           <article className="card card-wide surface-card" id="surface-lab">
@@ -1166,7 +1114,7 @@ function App() {
                 <span className="eyebrow">Surface overview</span>
                 <h3>Surface map by expiry and moneyness</h3>
               </div>
-              <span className="hero-pill">Start here</span>
+              <span className="hero-pill">{modeLabel} · {displayedTime}</span>
             </div>
             {surfacePending ? (
               <EmptyPanel loading>Loading the current option surface...</EmptyPanel>
@@ -1203,7 +1151,7 @@ function App() {
             <div className="card-header">
               <div>
                 <span className="eyebrow">Surface lab</span>
-                <h3>Surface shape lab</h3>
+                <h3>Surface shape lab · {selectedTicker}</h3>
               </div>
               <div className="scene-status">
                 <span className="scene-status-label">{focusPointStatus}</span>
@@ -1251,7 +1199,7 @@ function App() {
             <div className="card-header">
               <div>
                 <span className="eyebrow">Richest contracts</span>
-                <h3>Highest implied vols, laid out for scanning</h3>
+                <h3>Highest implied volatility · {selectedTicker}</h3>
               </div>
               <span className="hero-pill">Preview or pin in the lab</span>
             </div>
@@ -1322,8 +1270,8 @@ function App() {
               <h3>Inspect another surface and compare the shape.</h3>
               <p>Keep the same read path: surface map, shape lab, then the richest contracts worth pinning.</p>
             </div>
-            <a className="primary-button" href="#ticker-search">
-              Inspect another surface
+            <a className="primary-button" href="#overview">
+              Back to session
             </a>
           </section>
         </section>
@@ -1360,7 +1308,7 @@ function Heatmap({ heatmap }: { heatmap: HeatmapMatrix }) {
         ))}
 
         {heatmap.moneynessLabels.map((label, rowIndex) => (
-          <Fragment key={label}>
+          <Fragment key={rowIndex}>
             <div className="heatmap-label">{label}</div>
             {heatmap.cells[rowIndex].map((value, columnIndex) => (
               <div
